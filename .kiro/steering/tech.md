@@ -1,0 +1,4 @@
+- Use TypeScript estrito e CSS puro, sem bibliotecas externas de UI ou gráficos.
+- Toda a análise deve rodar no client-side. Se houver persistência, usar `localStorage`.
+- Interface em português (pt-BR) com tema escuro voltado para análise de segurança (SOC/WAF).
+- Não gere arquivos de testes automatizados para economizar execuções.

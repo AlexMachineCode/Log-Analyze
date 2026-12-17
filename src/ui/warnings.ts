@@ -22,7 +22,7 @@ export function mountWarnings(root: HTMLElement, store: Store): void {
     replaceChildren(
       details,
       h('summary', null,
-        `⚠ ${formatNumber(warnings.length)} linha(s) ignorada(s) · ${summaries.length > 0 ? `${formatNumber(summaries.length)} IP(s) no resumo` : `${formatNumber(events.length)} evento(s) válido(s)`}`),
+        `⚠ ${formatNumber(warnings.length)} aviso(s) · ${summaries.length > 0 ? `${formatNumber(summaries.length)} IP(s) no resumo` : `${formatNumber(events.length)} evento(s) válido(s)`}`),
       h('ul', null, ...items),
       warnings.length > MAX_SHOWN && h('p', { class: 'hint' }, `Mostrando os primeiros ${MAX_SHOWN} avisos.`),
     );

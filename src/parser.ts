@@ -1,5 +1,8 @@
 import { analyzeRequest, applyBehaviors, severityOf, isStaticAsset, serviceOf } from './classify.ts';
-import type { IpSummary, ParseResult, ParseWarning, WafEvent } from './types.ts';
+import { actionFromStatus, normalizeHeader, resolveColumn } from './columns.ts';
+import type {
+  ColumnField, ColumnInfo, ColumnOverrides, ColumnPresence, IpSummary, ParseResult, ParseWarning, WafEvent,
+} from './types.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -15,8 +18,11 @@ function snippet(s: string): string {
 /* ---------- Criação de evento (comum a todos os formatos) ---------- */
 
 interface EventFields {
-  timestamp: number;
+  timestamp: number | null;
+  timeText?: string;
   action: string;
+  status?: string | null;
+  weight?: number;
   rule: string;
   ip: string;
   country: string;
@@ -39,6 +45,9 @@ function makeEvent(f: EventFields, raw: unknown, id: number): WafEvent {
   return {
     id,
     timestamp: f.timestamp,
+    ...(f.timeText ? { timeText: f.timeText } : {}),
+    weight: f.weight ?? 1,
+    status: f.status ?? null,
     action: f.action.toUpperCase(),
     terminatingRuleId: f.rule,
     subRule,
@@ -105,6 +114,7 @@ function jsonToEvent(value: unknown, id: number): WafEvent | null {
     {
       timestamp: ts,
       action,
+      status: typeof value['responseCodeSent'] === 'number' ? String(value['responseCodeSent']) : null,
       rule: asString(value['terminatingRuleId']),
       ip: asString(req['clientIp']),
       country: asString(req['country']),
@@ -173,22 +183,8 @@ function splitCsv(line: string): string[] {
 
 const splitTsv = (line: string): string[] => line.split('\t').map((c) => c.trim());
 
-type FieldKey = keyof EventFields;
-const HEADER_KEYS: Record<string, FieldKey | 'index'> = {
-  '#': 'index', index: 'index',
-  data_hora: 'timestamp', timestamp: 'timestamp', datetime: 'timestamp', time: 'timestamp',
-  action: 'action', acao: 'action',
-  client_ip: 'ip', clientip: 'ip', ip: 'ip',
-  country: 'country', pais: 'country',
-  method: 'method', httpmethod: 'method', metodo: 'method',
-  uri: 'uri',
-  args: 'args',
-  terminatingruleid: 'rule', terminating_rule_id: 'rule', rule: 'rule', regra: 'rule',
-  user_agent: 'userAgent', useragent: 'userAgent', ua: 'userAgent',
-  sub_regra: 'subRule', subregra: 'subRule',
-  match_location: 'matchLocation',
-  matched_data: 'matchedData',
-};
+type FieldKey = ColumnField;
+type HeaderCell = FieldKey | 'index' | null;
 
 const FULL_ORDER: FieldKey[] = ['timestamp', 'action', 'ip', 'country', 'method', 'uri', 'args', 'rule', 'userAgent'];
 const REDUCED_ORDER: FieldKey[] = ['timestamp', 'action', 'uri', 'rule'];
@@ -196,25 +192,45 @@ const RAW_NAMES: Record<FieldKey, string> = {
   timestamp: 'data_hora', action: 'action', ip: 'client_ip', country: 'country', method: 'method',
   uri: 'uri', args: 'args', rule: 'terminatingruleid', userAgent: 'user_agent',
   subRule: 'sub_regra', matchLocation: 'match_location', matchedData: 'matched_data',
+  status: 'status', count: 'count',
 };
 
-const isHeaderLine = (t: string): boolean => {
-  const l = t.toLowerCase();
-  return l.includes('data_hora') && l.includes('action');
+const headerCells = (t: string): string[] =>
+  t.includes('\t') ? splitTsv(t) : t.includes(',') ? splitCsv(t) : t.split(/\s+/);
+
+/** Cabeçalho = pelo menos uma coluna reconhecida (alias ou mapeamento manual) e nenhuma célula começando por dígito. */
+const isHeaderLine = (t: string, ov: ColumnOverrides): boolean => {
+  const names = headerCells(t).map(normalizeHeader);
+  if (names.some((n) => /^\d/.test(n))) return false;
+  return names.some((n) => resolveColumn(n, ov) !== null || n in ov);
 };
 
-function parseHeader(t: string): Array<FieldKey | 'index' | null> {
-  const cells = t.includes('\t') ? splitTsv(t) : t.includes(',') ? splitCsv(t) : t.split(/\s+/);
-  return cells.map((c, i) => {
-    const name = c.replace(/^"|"$/g, '').trim().toLowerCase();
-    if (name === '' && i === 0) return 'index';
-    return HEADER_KEYS[name] ?? null;
+/** Primeira linha tabular só com rótulos (sem nenhum alias): vira cabeçalho para o mapeamento manual. */
+const looksLikeUnknownHeader = (t: string): boolean => {
+  if (!t.includes(',') && !t.includes('\t')) return false;
+  const cells = headerCells(t).map((c) => c.replace(/^"|"$/g, '').trim());
+  return cells.length > 0 && cells.every((c) => /^[A-Za-z_][\w .-]*$/.test(c));
+};
+
+function parseHeader(t: string, ov: ColumnOverrides): { cells: HeaderCell[]; info: ColumnInfo } {
+  const raw = headerCells(t);
+  const info: ColumnInfo = { columns: [] };
+  const cells = raw.map((c, i): HeaderCell => {
+    const key = normalizeHeader(c);
+    if ((key === '' && i === 0) || key === '#' || key === 'index') return 'index';
+    const field = resolveColumn(key, ov);
+    info.columns.push({ name: c.replace(/^"|"$/g, '').trim() || `(coluna ${i + 1})`, key, field });
+    return field;
   });
+  return { cells, info };
 }
+
+/** `mm:ss` ou `mm:ss.0`: data_hora truncada pelo Excel. */
+const TRUNCATED_TIME = /^\d{1,2}:\d{2}(?:[.,]\d+)?$/;
 
 function rowToEvent(
   cellsIn: string[],
-  header: Array<FieldKey | 'index' | null> | null,
+  header: HeaderCell[] | null,
   id: number,
 ): WafEvent | string {
   let cells = cellsIn;
@@ -227,7 +243,7 @@ function rowToEvent(
     }
     if (cells.length > header.length) return `número de colunas (${cells.length}) maior que o do cabeçalho (${header.length}).`;
     header.forEach((key, i) => {
-      if (key && key !== 'index') values[key] = clean(cells[i] ?? '');
+      if (key && key !== 'index' && !(key in values)) values[key] = clean(cells[i] ?? '');
     });
   } else {
     const hasIndex =
@@ -242,15 +258,29 @@ function rowToEvent(
     order.forEach((key, i) => { values[key] = clean(cells[i] ?? ''); });
   }
 
-  const tsText = values.timestamp ?? '';
-  const timestamp = parseTimestamp(tsText);
-  if (!Number.isFinite(timestamp)) return `data_hora inválida: "${tsText}".`;
-  const action = values.action ?? '';
-  if (!action) return 'coluna "action" vazia.';
+  let timestamp: number | null = null;
+  let timeText: string | undefined;
+  const tsText = values.timestamp;
+  if (tsText !== undefined) {
+    if (TRUNCATED_TIME.test(tsText.trim())) {
+      // Excel cortou a data (mm:ss.0): mantém a linha, sem timestamp.
+      timeText = tsText.trim();
+    } else {
+      timestamp = parseTimestamp(tsText);
+      if (!Number.isFinite(timestamp)) return `data_hora inválida: "${tsText}".`;
+    }
+  }
+  let action = values.action;
+  if (action === '') return 'coluna "action" vazia.';
+  const status = values.status === undefined ? null : values.status || null;
+  if (action === undefined) action = status !== null ? actionFromStatus(status) : NA;
 
   const f: EventFields = {
     timestamp,
+    ...(timeText ? { timeText } : {}),
     action,
+    status,
+    weight: values.count === undefined ? 1 : Number(values.count) || 0,
     rule: values.rule ?? NA,
     ip: values.ip ?? NA,
     country: values.country ?? NA,
@@ -263,11 +293,7 @@ function rowToEvent(
     matchedData: values.matchedData ?? '',
   };
   const raw: Record<string, string> = {};
-  for (const key of FULL_ORDER) raw[RAW_NAMES[key]] = f[key as Exclude<FieldKey, 'timestamp'>] as string;
-  raw['data_hora'] = tsText;
-  if (f.subRule) raw['sub_regra'] = f.subRule;
-  if (f.matchLocation) raw['match_location'] = f.matchLocation;
-  if (f.matchedData) raw['matched_data'] = f.matchedData;
+  for (const key of Object.keys(values) as FieldKey[]) raw[RAW_NAMES[key]] = values[key] ?? '';
   return makeEvent(f, raw, id);
 }
 
@@ -401,8 +427,25 @@ function tryParse(text: string): { ok: true; value: unknown } | { ok: false } {
   }
 }
 
-export function parseWafLogs(input: string): ParseResult {
-  const result = parseInner(input);
+function presenceOf(events: readonly WafEvent[], weighted: boolean): ColumnPresence {
+  const real = (v: string): boolean => v !== '' && v !== NA;
+  return {
+    ip: events.some((e) => real(e.clientIp)),
+    timestamp: events.some((e) => e.timestamp !== null),
+    uri: events.some((e) => real(e.uri)),
+    action: events.some((e) => e.action !== NA),
+    status: events.some((e) => e.status !== null),
+    method: events.some((e) => real(e.httpMethod)),
+    count: weighted,
+  };
+}
+
+/** `overrides` = mapeamento manual de colunas (nome normalizado -> campo, null = ignorar). */
+export function parseWafLogs(input: string, overrides: ColumnOverrides = {}): ParseResult {
+  const meta: { weighted: boolean; columns: ColumnInfo | null } = { weighted: false, columns: null };
+  const result = parseInner(input, overrides, meta);
+  result.present = presenceOf(result.events, meta.weighted);
+  result.columns = meta.columns;
   if (result.events.length > 0 && result.summaries.length > 0) {
     result.warnings.push({
       line: 0, kind: 'schema',
@@ -415,12 +458,13 @@ export function parseWafLogs(input: string): ParseResult {
   return result;
 }
 
-function parseInner(input: string): ParseResult {
+function parseInner(input: string, ov: ColumnOverrides, meta: { weighted: boolean; columns: ColumnInfo | null }): ParseResult {
+  const empty = (): ColumnPresence => ({ ip: false, timestamp: false, uri: false, action: false, status: false, method: false, count: false });
   const text = input.replace(/^\uFEFF/, '').trim();
   const events: WafEvent[] = [];
   const warnings: ParseWarning[] = [];
   const summaries: IpSummary[] = [];
-  if (!text) return { events, summaries, warnings, totalLines: 0 };
+  if (!text) return { events, summaries, warnings, totalLines: 0, present: empty(), columns: null };
 
   let nextId = 0;
   const addJson = (value: unknown, line: number, raw: string): void => {
@@ -450,15 +494,33 @@ function parseInner(input: string): ParseResult {
     if (whole.ok) {
       if (Array.isArray(whole.value)) {
         whole.value.forEach((item, i) => addJson(item, i + 1, JSON.stringify(item) ?? ''));
-        return { events, summaries, warnings, totalLines: whole.value.length };
+        return { events, summaries, warnings, totalLines: whole.value.length, present: empty(), columns: null };
       }
       addJson(whole.value, 1, text);
-      return { events, summaries, warnings, totalLines: 1 };
+      return { events, summaries, warnings, totalLines: 1, present: empty(), columns: null };
     }
   }
 
   // Linha a linha: JSONL, CSV/TSV do Athena e resumo por IP.
-  let header: Array<FieldKey | 'index' | null> | null = null;
+  let header: HeaderCell[] | null = null;
+  let skipRows = false;
+  let truncatedWarned = false;
+  const setHeader = (t: string, lineNo: number): void => {
+    const parsed = parseHeader(t, ov);
+    header = parsed.cells;
+    if (!meta.columns) {
+      meta.columns = parsed.info;
+      meta.weighted = parsed.cells.includes('count');
+    }
+    skipRows = !parsed.cells.some((c) => c !== null && c !== 'index');
+    if (skipRows) {
+      warnings.push({
+        line: lineNo, kind: 'schema',
+        message: 'Nenhuma coluna reconhecida no cabeçalho. Use "Mapear colunas" para indicar o que cada coluna representa.',
+        snippet: snippet(t),
+      });
+    }
+  };
   let summaryHeader: Array<SummaryKey | 'index' | null> | null = null;
   let counted = 0;
   text.split(/\r?\n/).forEach((line, i) => {
@@ -477,12 +539,17 @@ function parseInner(input: string): ParseResult {
       summaryHeader = parseSummaryHeader(t);
       return;
     }
-    if (isHeaderLine(t)) {
-      header = parseHeader(t);
+    if (isHeaderLine(t, ov)) {
+      setHeader(t, lineNo);
       return;
     }
     if (t[0] === '#') return;
+    if (counted === 0 && !header && !summaryHeader && looksLikeUnknownHeader(t)) {
+      setHeader(t, lineNo);
+      return;
+    }
     counted++;
+    if (skipRows) return;
 
     const sm = toSummary(t, summaries.length);
     if (sm) {
@@ -500,12 +567,21 @@ function parseInner(input: string): ParseResult {
 
     let cells: string[] | null = null;
     if (line.includes('\t')) cells = splitTsv(line.replace(/\r$/, ''));
+    else if (header && (t.includes(',') || (header as HeaderCell[]).length === 1)) cells = splitCsv(t);
     else if (LOOKS_CSV(t)) cells = splitCsv(t);
     if (cells) {
       const res = rowToEvent(cells, header, nextId);
       if (typeof res === 'string') {
         warnings.push({ line: lineNo, kind: 'schema', message: `Linha tabular ignorada: ${res}`, snippet: snippet(t) });
       } else {
+        if (res.timeText !== undefined && !truncatedWarned) {
+          truncatedWarned = true;
+          warnings.push({
+            line: 0, kind: 'schema',
+            message: 'data_hora truncado no formato mm:ss.0; timeline desativada.',
+            snippet: res.timeText,
+          });
+        }
         events.push(res);
         nextId++;
       }
@@ -514,5 +590,5 @@ function parseInner(input: string): ParseResult {
     warnings.push({ line: lineNo, kind: 'json', message: 'Formato não reconhecido: linha ignorada.', snippet: snippet(t) });
   });
 
-  return { events, summaries, warnings, totalLines: counted };
+  return { events, summaries, warnings, totalLines: counted, present: empty(), columns: null };
 }

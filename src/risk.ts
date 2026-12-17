@@ -1,6 +1,7 @@
 import { formatDate, formatDuration, formatNumber, formatPercent, tzLabel } from './format.ts';
+import { buildDossier, shortRule } from './dossier.ts';
 import type { Dossier } from './dossier.ts';
-import type { PatternCategory, TimeZoneMode } from './types.ts';
+import type { ColumnPresence, PatternCategory, TimeZoneMode, WafEvent } from './types.ts';
 
 export type RiskLevel = 'critical' | 'high' | 'medium' | 'low';
 
@@ -10,6 +11,8 @@ export interface Risk {
   score: number;
   /** Sinais que contribuíram para a pontuação, em texto. */
   factors: string[];
+  /** Critérios não avaliados por falta de coluna no CSV. */
+  notEvaluated: string[];
   rationale: string;
   recommendation: string;
 }
@@ -40,19 +43,27 @@ const RECOMMENDATION: Record<RiskLevel, string> = {
 /** Classificação objetiva por pontuação. A tabela de pesos está em .kiro/specs/incident-response-upgrade/design.md. */
 export function assessRisk(d: Dossier): Risk {
   const factors: string[] = [];
+  const notEvaluated: string[] = [];
+  const a = d.available;
+  if (!a.action) notEvaluated.push('bloqueios (sem action/status)');
+  if (!a.uri) notEvaluated.push('dispersão de rotas e categorias ofensivas (sem uri)');
+  // Em CSV agregado por contagem, a linha não é um minuto: o pico por minuto não é confiável.
+  const peakUsable = a.timestamp && !a.count;
+  if (!a.timestamp) notEvaluated.push('pico por minuto (sem timestamp)');
+  else if (a.count) notEvaluated.push('pico por minuto (CSV agregado por contagem)');
   let score = 0;
 
-  const blocksPts = d.block >= 100 ? 3 : d.block >= 30 ? 2 : d.block >= 10 ? 1 : 0;
+  const blocksPts = !a.action ? 0 : d.block >= 100 ? 3 : d.block >= 30 ? 2 : d.block >= 10 ? 1 : 0;
   if (blocksPts) { score += blocksPts; factors.push(`${formatNumber(d.block)} bloqueios (${formatPercent(d.blockRate)} dos eventos)`); }
 
-  if (d.highDispersion) { score += 1; factors.push(`dispersão de rotas de ${formatPercent(d.dispersion)} (${formatNumber(d.distinctRoutes)} rotas distintas)`); }
+  if (a.uri && d.highDispersion) { score += 1; factors.push(`dispersão de rotas de ${formatPercent(d.dispersion)} (${formatNumber(d.distinctRoutes)} rotas distintas)`); }
 
-  const peakPts = d.peakPerMin >= 100 ? 2 : d.peakPerMin >= 30 ? 1 : 0;
+  const peakPts = !peakUsable ? 0 : d.peakPerMin >= 100 ? 2 : d.peakPerMin >= 30 ? 1 : 0;
   if (peakPts) { score += peakPts; factors.push(`pico de ${formatNumber(d.peakPerMin)} req/min`); }
 
   let catPts = 0;
   const offensive: string[] = [];
-  for (const [cat, weight] of OFFENSIVE) {
+  for (const [cat, weight] of a.uri ? OFFENSIVE : []) {
     const st = d.categories.find((c) => c.category === cat);
     if (!st) continue;
     catPts += weight;
@@ -71,15 +82,16 @@ export function assessRisk(d: Dossier): Risk {
   const rationale = factors.length === 0
     ? `Pontuação ${score}: sem categorias ofensivas, poucos bloqueios e sem pico relevante de requisições.`
     : `Pontuação ${score}: ${factors.join('; ')}.${capped ? ' Sem categoria ofensiva, o nível é limitado a Médio.' : ''}`;
+  const note = notEvaluated.length ? ` Critérios não avaliados por falta de coluna: ${notEvaluated.join('; ')}.` : '';
 
-  return { level, label, score, factors, rationale, recommendation: RECOMMENDATION[level] };
+  return { level, label, score, factors, notEvaluated, rationale: rationale + note, recommendation: RECOMMENDATION[level] };
 }
 
 /** Bloco estruturado para colar em chamados de bloqueio. */
 export function buildReferral(d: Dossier, risk: Risk, tz: TimeZoneMode): string {
   const country = d.countries.length ? ` (${d.countries.join(', ')})` : '';
   const lines: string[] = ['ENCAMINHAMENTO: ANÁLISE DE IP (AWS WAF)', ''];
-  lines.push(`Alvo: ${d.targetIp}${country}`);
+  if (d.available.ip) lines.push(d.targetIp ? `Alvo: ${d.targetIp}${country}` : `Alvo: todos os IPs do CSV (${formatNumber(d.distinctIps)} distintos)`);
   if (d.minTs !== null && d.maxTs !== null) {
     lines.push(`Janela: ${formatDate(d.minTs, tz)} a ${formatDate(d.maxTs, tz)} (${tzLabel(tz)}, ${formatDuration(d.maxTs - d.minTs)})`);
   }
@@ -88,8 +100,14 @@ export function buildReferral(d: Dossier, risk: Risk, tz: TimeZoneMode): string 
   lines.push(`Ação sugerida: ${risk.recommendation}`, '');
 
   lines.push('Evidências principais:');
-  lines.push(`- ${formatNumber(d.total)} evento(s): ${formatNumber(d.block)} BLOCK, ${formatNumber(d.allow)} ALLOW${d.count ? `, ${formatNumber(d.count)} COUNT` : ''}`);
-  lines.push(`- ${formatNumber(d.distinctRoutes)} rota(s) distinta(s), pico de ${formatNumber(d.peakPerMin)} req/min`);
+  lines.push(d.available.action
+    ? `- ${formatNumber(d.total)} evento(s): ${formatNumber(d.block)} BLOCK, ${formatNumber(d.allow)} ALLOW${d.count ? `, ${formatNumber(d.count)} COUNT` : ''}`
+    : `- ${formatNumber(d.total)} evento(s)`);
+  const stats = [
+    d.available.uri ? `${formatNumber(d.distinctRoutes)} rota(s) distinta(s)` : '',
+    d.available.timestamp && !d.available.count ? `pico de ${formatNumber(d.peakPerMin)} req/min` : '',
+  ].filter(Boolean);
+  if (stats.length) lines.push(`- ${stats.join(', ')}`);
   for (const c of d.categories.filter((x) => OFFENSIVE.some(([k]) => k === x.category))) {
     lines.push(`- ${c.label}: ${formatNumber(c.count)} req (${c.indicators.slice(0, 3).join(', ')})`);
   }
@@ -109,4 +127,40 @@ export function buildReferral(d: Dossier, risk: Risk, tz: TimeZoneMode): string 
   if (rules.length === 0) lines.push('- (nenhuma)');
   for (const r of rules) lines.push(`- ${r.value}: ${formatNumber(r.count)} evento(s), ${formatNumber(r.blocked)} bloqueio(s)`);
   return lines.join('\n');
+}
+
+export interface IpRow {
+  ip: string;
+  total: number;
+  block: number;
+  allow: number;
+  score: number;
+  level: RiskLevel;
+  topRule: string;
+  /** Houve ao menos uma requisição ALLOW com categoria ofensiva (payload que passou pelo WAF). */
+  offensiveAllow: boolean;
+}
+
+/** Um dossiê e um risco por IP. Eventos sem IP ficam fora da lista. */
+export function buildIpRows(events: readonly WafEvent[], present: ColumnPresence): IpRow[] {
+  if (!present.ip) return [];
+  const groups = new Map<string, WafEvent[]>();
+  for (const e of events) {
+    if (e.clientIp === '' || e.clientIp === 'N/A') continue;
+    const g = groups.get(e.clientIp);
+    if (g) g.push(e);
+    else groups.set(e.clientIp, [e]);
+  }
+  const rows: IpRow[] = [];
+  for (const [ip, list] of groups) {
+    const d = buildDossier(list, present);
+    const r = assessRisk(d);
+    const top = d.topRules[0]?.value ?? '';
+    const offensiveAllow = list.some((e) => e.action === 'ALLOW' && e.weight > 0 && e.patterns.some((p) => OFFENSIVE.some(([c]) => c === p)));
+    rows.push({
+      ip, total: d.total, block: d.block, allow: d.allow, score: r.score, level: r.level, offensiveAllow,
+      topRule: top === '' || top === 'N/A' || top === '(sem regra)' ? '' : shortRule(top),
+    });
+  }
+  return rows;
 }

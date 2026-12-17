@@ -327,7 +327,10 @@ tr.detail pre { margin: 0; padding: 14px 18px; font-size: 12px; line-height: 1.6
 .pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 .page-info { color: var(--muted); font: 12px var(--mono); }
 .num { text-align: right; white-space: nowrap; }
-.reasons { min-width: 260px; }
+.reasons { min-width: 200px; }
+.summary-table td, .summary-table thead th { padding-left: 10px; padding-right: 10px; }
+.summary-table td.act-cell { white-space: nowrap; padding-right: 16px; }
+.summary-table td.ab-cell { min-width: 150px; }
 .empty { color: var(--muted); margin: 0; }
 .empty.big { text-align: center; padding: 28px 8px; }
 
@@ -419,3 +422,14 @@ tr.hot-row td:first-child { box-shadow: inset 2px 0 0 rgba(245, 158, 11, 0.75); 
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* Mapeamento manual de colunas */
+.colmap { margin-top: 12px; }
+.colmap summary { cursor: pointer; font-weight: 600; }
+.colmap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin: 10px 0; }
+.missing-note { margin: 0 0 8px; opacity: 0.8; }
+
+/* Lista de IPs (multi-IP) */
+.ip-wrap { max-height: 280px; }
+.ip-table td, .ip-table th { white-space: nowrap; }
+.ip-table td:last-child { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }

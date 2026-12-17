@@ -93,12 +93,12 @@ export function investigateQuery(r: PartitionRange, ip?: string): string | null 
     httprequest.args AS args,
     terminatingruleid,
     COALESCE(
-        filter(httprequest.headers, h -> lower(h.name) = 'user-agent')[1].value,
+        element_at(filter(httprequest.headers, h -> lower(h.name) = 'user-agent'), 1).value,
         'N/A'
     ) AS user_agent,
-    COALESCE(filter(rulegrouplist, r -> r.terminatingrule IS NOT NULL)[1].terminatingrule.ruleid, '') AS sub_regra,
-    COALESCE(terminatingrulematchdetails[1].location, '') AS match_location,
-    COALESCE(array_join(terminatingrulematchdetails[1].matcheddata, ' '), '') AS matched_data
+    COALESCE(element_at(filter(rulegrouplist, r -> r.terminatingrule IS NOT NULL), 1).terminatingrule.ruleid, '') AS sub_regra,
+    COALESCE(element_at(terminatingrulematchdetails, 1).location, '') AS match_location,
+    COALESCE(array_join(element_at(terminatingrulematchdetails, 1).matcheddata, ' '), '') AS matched_data
 FROM waf_exemplo
 WHERE date >= '${r.from}'
   AND date <= '${r.to}'

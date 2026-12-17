@@ -49,7 +49,7 @@ export function mountSummaryTable(root: HTMLElement, store: Store): void {
     headBtns.set(key, b);
     return h('th', { scope: 'col' }, b);
   };
-  const table = h('table', { class: 'events', 'aria-label': 'IPs suspeitos (Hunting)' },
+  const table = h('table', { class: 'events summary-table', 'aria-label': 'IPs suspeitos (Hunting)' },
     h('thead', null, h('tr', null,
       h('th', { scope: 'col' }, '#'),
       th('IP', 'ip'), th('País', 'country'), th('Bloqueios', 'blocked'), th('Allow', 'allowed'),
@@ -116,7 +116,7 @@ export function mountSummaryTable(root: HTMLElement, store: Store): void {
     pager.hidden = list.length === 0;
     const start = page * PAGE_SIZE;
     const slice = list.slice(start, start + PAGE_SIZE);
-    replaceChildren(tbody, ...slice.map((r) => {
+    replaceChildren(tbody, ...slice.map((r, i) => {
       const total = r.blocked + r.allowed;
       const reasons = h('td', { class: 'reasons' }, ...(r.reasons.length
         ? r.reasons.map((x) => h('span', { class: 'tag rule-tag mono', title: x }, x))
@@ -140,6 +140,7 @@ export function mountSummaryTable(root: HTMLElement, store: Store): void {
         void copyText(q).then((ok) => flash(copyBtn, ok, 'Copiar Query do IP'));
       });
       return h('tr', { class: hot ? 'hot-row' : '' },
+        h('td', { class: 'num muted' }, String(start + i + 1)),
         h('td', { class: 'mono nowrap ip-cell' }, r.ip),
         h('td', { class: 'mono' }, r.country || '—'),
         h('td', { class: 'num act-block' }, formatNumber(r.blocked)),
@@ -149,7 +150,7 @@ export function mountSummaryTable(root: HTMLElement, store: Store): void {
           h('span', { class: `ab-label ${hot ? 'hot' : ''}`.trim() }, `${formatPercent(rate * 100)} ALLOW${hot ? ' ⚠' : ''}`)),
         h('td', { class: 'num' }, formatNumber(r.distinctRoutes)),
         reasons,
-        h('td', null, copyBtn),
+        h('td', { class: 'act-cell' }, copyBtn),
       );
     }));
     info.textContent = `Exibindo ${formatNumber(start + 1)}–${formatNumber(start + slice.length)} de ${formatNumber(list.length)}`;

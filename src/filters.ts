@@ -27,8 +27,8 @@ export function applyFilters(events: readonly WafEvent[], f: Filters): WafEvent[
     if (f.category && !e.patterns.includes(f.category as PatternCategory)) return false;
     if (f.onlySuspicious && e.severity === 'normal') return false;
     if (f.uri && e.uri !== f.uri) return false;
-    if (f.from !== null && e.timestamp < f.from) return false;
-    if (f.to !== null && e.timestamp > f.to) return false;
+    if (f.from !== null && (e.timestamp === null || e.timestamp < f.from)) return false;
+    if (f.to !== null && (e.timestamp === null || e.timestamp > f.to)) return false;
     if (q && !e.searchText.includes(q)) return false;
     return true;
   });

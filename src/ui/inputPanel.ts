@@ -1,12 +1,14 @@
 import { copyText } from '../clipboard.ts';
 import { h, icon, sectionHead } from '../dom.ts';
 import { formatNumber } from '../format.ts';
+import { ALL_PRESENT, FIELD_LABEL } from '../columns.ts';
 import { EMPTY_FILTERS } from '../filters.ts';
 import { parseWafLogs } from '../parser.ts';
 import { describeRange, huntingQuery, investigateQuery, PERIOD_LABEL, resolveRange } from '../athena.ts';
 import type { PartitionRange, QueryPeriod } from '../athena.ts';
 import { generateSampleLogs } from '../sample.ts';
 import type { Store } from '../store.ts';
+import type { ColumnField, ColumnInfo, ColumnOverrides } from '../types.ts';
 
 const ALLOWED_EXT = ['.json', '.jsonl', '.log', '.txt', '.csv', '.tsv'];
 const MAX_BYTES = 50 * 1024 * 1024;
@@ -16,6 +18,9 @@ export function mountInputPanel(root: HTMLElement, store: Store): void {
   // Fonte dos logs, mantida apenas em memória (não persistida).
   let source = '';
   let collapsed = false;
+  // Mapeamento manual de colunas. Vale só para a fonte atual (zera quando o conteúdo muda).
+  let overrides: ColumnOverrides = {};
+  let analyzedSource = '';
 
   const textarea = h('textarea', {
     id: 'log-input',
@@ -50,8 +55,12 @@ export function mountInputPanel(root: HTMLElement, store: Store): void {
       return;
     }
     const t0 = performance.now();
-    const res = parseWafLogs(text);
+    if (text !== analyzedSource) overrides = {};
+    analyzedSource = text;
+    const res = parseWafLogs(text, overrides);
     store.setState({
+      present: res.present,
+      columns: res.columns,
       events: res.events,
       summaries: res.summaries,
       warnings: res.warnings,
@@ -62,6 +71,7 @@ export function mountInputPanel(root: HTMLElement, store: Store): void {
       expanded: new Set(),
       tab: 'dossier',
       dossierAction: 'ALL',
+      selectedIp: null,
     });
     collapsed = res.events.length > 0 || res.summaries.length > 0;
     syncLayout();
@@ -122,10 +132,12 @@ export function mountInputPanel(root: HTMLElement, store: Store): void {
   });
   clearBtn.addEventListener('click', () => {
     source = '';
+    analyzedSource = '';
+    overrides = {};
     textarea.value = '';
     store.setState({
-      events: [], summaries: [], warnings: [], totalLines: 0, analyzed: false,
-      filters: EMPTY_FILTERS, page: 0, expanded: new Set(), tab: 'dossier', dossierAction: 'ALL',
+      events: [], summaries: [], warnings: [], totalLines: 0, analyzed: false, present: ALL_PRESENT, columns: null,
+      filters: EMPTY_FILTERS, page: 0, expanded: new Set(), tab: 'dossier', dossierAction: 'ALL', selectedIp: null,
     });
     collapsed = false;
     syncLayout();
@@ -203,10 +215,55 @@ export function mountInputPanel(root: HTMLElement, store: Store): void {
     h('div', { class: 'actions' }, analyzeBtn, sampleBtn, uploadBtn, clearBtn, collapseBtn, fileInput),
     h('details', { class: 'formats' },
       h('summary', null, 'Formatos aceitos e observações'),
-      h('p', { class: 'hint' }, 'Colunas esperadas: data_hora, action, client_ip, country, method, uri, args, terminatingruleid, user_agent. Detecção automática: JSON/JSONL do AWS WAF, CSV do Athena (aspas duplas), tabela TSV copiada do console (com ou sem #; versão reduzida de 4 colunas: data_hora, action, uri, terminatingruleid) e resumo agregado por IP (Query 1: ip, pais, qtd_ataques_bloqueados, qtd_passou_allow, rotas_distintas, motivos_do_block, com motivos como [RegraA, RegraB] ou separados por vírgula, em CSV, TSV ou JSON). Datas sem fuso são lidas como UTC. Novo conteúdo substitui o atual. Nas queries, as datas seguem o período escolhido (partições em UTC). Ajuste o nome da tabela e, na Query 2, o IP alvo.')),
+      h('p', { class: 'hint' }, 'Nenhuma coluna é obrigatória: o CSV/TSV com cabeçalho é aceito com pelo menos uma coluna reconhecida (ip, timestamp/data_hora, uri, action, status, method, count e sinônimos; também args, user_agent, country, terminatingruleid, sub_regra, match_location, matched_data). Com coluna de contagem (count, total, qtd, hits...) cada linha vale esse número; sem ela, cada linha vale 1. Colunas com outro nome podem ser mapeadas manualmente após a análise. Sem action, o status HTTP define Block (403) e Allow (2xx/3xx). Sem cabeçalho: 9 colunas (data_hora, action, client_ip, country, method, uri, args, terminatingruleid, user_agent) ou 4 (data_hora, action, uri, terminatingruleid). Detecção automática: JSON/JSONL do AWS WAF, CSV do Athena (aspas duplas), tabela TSV copiada do console (com ou sem #) e resumo agregado por IP (Query 1: ip, pais, qtd_ataques_bloqueados, qtd_passou_allow, rotas_distintas, motivos_do_block, com motivos como [RegraA, RegraB] ou separados por vírgula, em CSV, TSV ou JSON). Datas sem fuso são lidas como UTC. Novo conteúdo substitui o atual. Nas queries, as datas seguem o período escolhido (partições em UTC). Ajuste o nome da tabela e, na Query 2, o IP alvo.')),
     status,
   );
-  root.append(full, compact);
+
+  /* ---------- Mapeamento manual de colunas ---------- */
+  const FIELDS = (Object.keys(FIELD_LABEL) as ColumnField[]);
+  const mapBody = h('div', { class: 'colmap-grid' });
+  const mapSummary = h('summary', null);
+  const mapApply = btn('Reanalisar com este mapeamento', 'btn primary small');
+  const mapBox = h('details', { class: 'panel colmap' },
+    mapSummary,
+    h('p', { class: 'hint' }, 'Indique o que cada coluna do CSV representa. Escolha "Ignorar" para colunas que não correspondem a nenhum campo.'),
+    mapBody, h('div', { class: 'actions' }, mapApply));
+  mapBox.hidden = true;
+  const mapSelects: Array<{ key: string; sel: HTMLSelectElement }> = [];
+  let mapFor: ColumnInfo | null = null;
+  const renderMap = (): void => {
+    const info = store.getState().columns;
+    if (info === mapFor) return;
+    mapFor = info;
+    mapSelects.length = 0;
+    mapBody.replaceChildren();
+    const unknown = info ? info.columns.filter((c) => c.field === null && !(c.key in overrides)).length : 0;
+    mapBox.hidden = !info || info.columns.length === 0 || (unknown === 0 && Object.keys(overrides).length === 0);
+    if (!info || mapBox.hidden) return;
+    mapBox.open = unknown > 0;
+    mapSummary.textContent = unknown > 0
+      ? `⚠ ${unknown} coluna(s) não reconhecida(s). Mapear colunas manualmente`
+      : 'Mapear colunas manualmente';
+    info.columns.forEach((c, i) => {
+      const id = `colmap-${i}`;
+      const sel = h('select', { id, class: 'compact-select' },
+        h('option', { value: '' }, 'Ignorar'),
+        ...FIELDS.map((f) => h('option', { value: f }, FIELD_LABEL[f])));
+      sel.value = c.field ?? '';
+      mapSelects.push({ key: c.key, sel });
+      mapBody.append(h('div', { class: 'field' }, h('label', { for: id, class: 'mono' }, c.name), sel));
+    });
+  };
+  mapApply.addEventListener('click', () => {
+    const next: ColumnOverrides = {};
+    for (const { key, sel } of mapSelects) next[key] = sel.value === '' ? null : (sel.value as ColumnField);
+    overrides = next;
+    mapFor = null;
+    analyzedSource = source;
+    analyze();
+  });
+
+  root.append(full, compact, mapBox);
 
   function syncLayout(): void {
     const st = store.getState();
@@ -227,7 +284,7 @@ export function mountInputPanel(root: HTMLElement, store: Store): void {
     collapsed = true;
     syncLayout();
   });
-  store.subscribe(() => { syncLayout(); syncWindow(); });
+  store.subscribe(() => { syncLayout(); syncWindow(); renderMap(); });
   syncLayout();
   syncWindow();
 }

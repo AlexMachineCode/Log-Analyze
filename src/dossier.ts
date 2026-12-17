@@ -1,6 +1,7 @@
 import { CATEGORY_LABEL, CATEGORY_ORDER, isStrong, severityOf } from './classify.ts';
 import { formatDate, formatDuration, formatNumber, formatPercent, tzLabel } from './format.ts';
-import type { PatternCategory, RankItem, TimeZoneMode, WafEvent } from './types.ts';
+import { ALL_PRESENT } from './columns.ts';
+import type { ColumnPresence, PatternCategory, RankItem, TimeZoneMode, WafEvent } from './types.ts';
 
 /* Fatos exibidos como tags (observações objetivas, sem classificação de risco). */
 const PEAK_TAG_MIN = 10; // req/min
@@ -62,7 +63,10 @@ export interface Route {
 }
 
 export interface Dossier {
-  targetIp: string;
+  /** Colunas que existem nos dados. Cálculos e blocos da UI dependem disto. */
+  available: ColumnPresence;
+  /** IP único dos eventos. null quando há 0 ou 2+ IPs (visão agregada). */
+  targetIp: string | null;
   distinctIps: number;
   total: number;
   allow: number;
@@ -116,13 +120,14 @@ export function buildTimeline(
     start: first + i * size, allow: 0, block: 0, count: 0, other: 0, total: 0,
   }));
   for (const e of events) {
+    if (e.timestamp === null) continue;
     const b = buckets[Math.floor((e.timestamp - first) / size)];
     if (!b) continue;
-    b.total++;
-    if (e.action === 'ALLOW') b.allow++;
-    else if (e.action === 'BLOCK') b.block++;
-    else if (e.action === 'COUNT') b.count++;
-    else b.other++;
+    b.total += e.weight;
+    if (e.action === 'ALLOW') b.allow += e.weight;
+    else if (e.action === 'BLOCK') b.block += e.weight;
+    else if (e.action === 'COUNT') b.count += e.weight;
+    else b.other += e.weight;
   }
   let max = 0, peakIndex = -1;
   buckets.forEach((b, i) => { if (b.total > max) { max = b.total; peakIndex = i; } });
@@ -144,11 +149,11 @@ export function shortRule(rule: string): string {
 const plural = (n: number, one: string, many: string): string => `${formatNumber(n)} ${n === 1 ? one : many}`;
 
 /** Dados do alvo. O conjunto de eventos é tratado como a consulta de um único IP alvo. */
-export function buildDossier(events: readonly WafEvent[]): Dossier {
+export function buildDossier(events: readonly WafEvent[], available: ColumnPresence = ALL_PRESENT): Dossier {
   const ipCounts = new Map<string, number>();
-  for (const e of events) if (isReal(e.clientIp)) ipCounts.set(e.clientIp, (ipCounts.get(e.clientIp) ?? 0) + 1);
+  for (const e of events) if (isReal(e.clientIp)) ipCounts.set(e.clientIp, (ipCounts.get(e.clientIp) ?? 0) + e.weight);
   const ranked = [...ipCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  const targetIp = ranked[0]?.[0] ?? 'N/A';
+  const targetIp = ranked.length === 1 ? (ranked[0]?.[0] ?? null) : null;
 
   let allow = 0, block = 0, count = 0, other = 0;
   let minTs: number | null = null, maxTs: number | null = null;
@@ -165,53 +170,62 @@ export function buildDossier(events: readonly WafEvent[]): Dossier {
   const perMinute = new Map<number, number>();
   const matchMap = new Map<string, MatchSample>();
 
-  const bump = (m: Map<string, RankItem>, key: string, blocked: boolean): void => {
+  const bump = (m: Map<string, RankItem>, key: string, blocked: boolean, w: number): void => {
     const it = m.get(key) ?? { value: key, count: 0, blocked: 0 };
-    it.count++;
-    if (blocked) it.blocked++;
+    it.count += w;
+    if (blocked) it.blocked += w;
     m.set(key, it);
   };
 
+  let total = 0;
   for (const e of events) {
+    const w = e.weight;
     const isBlock = e.action === 'BLOCK';
-    if (isBlock) block++;
-    else if (e.action === 'ALLOW') allow++;
-    else if (e.action === 'COUNT') count++;
-    else other++;
-    if (minTs === null || e.timestamp < minTs) minTs = e.timestamp;
-    if (maxTs === null || e.timestamp > maxTs) maxTs = e.timestamp;
+    total += w;
+    if (isBlock) block += w;
+    else if (e.action === 'ALLOW') allow += w;
+    else if (e.action === 'COUNT') count += w;
+    else other += w;
+    if (e.timestamp !== null) {
+      if (minTs === null || e.timestamp < minTs) minTs = e.timestamp;
+      if (maxTs === null || e.timestamp > maxTs) maxTs = e.timestamp;
+    }
 
-    if (isReal(e.country)) bump(countries, e.country, isBlock);
+    if (isReal(e.country)) bump(countries, e.country, isBlock, w);
     if (isReal(e.userAgent)) {
-      bump(uas, e.userAgent, isBlock);
+      bump(uas, e.userAgent, isBlock, w);
       const m = TOOL_UA.exec(e.userAgent);
       if (m) scanners.add(m[0].toLowerCase());
-    } else uaAbsent++;
+    } else uaAbsent += w;
     if (isReal(e.uri)) allRoutes.add(e.uri);
-    bump(rules, e.ruleLabel || '(sem regra)', isBlock);
+    bump(rules, e.ruleLabel || '(sem regra)', isBlock, w);
     if (e.matchedData) {
       const mk = `${e.ruleLabel}\u0000${e.matchLocation}\u0000${e.matchedData}`;
       const ms = matchMap.get(mk) ?? { rule: e.ruleLabel, location: e.matchLocation, data: e.matchedData, count: 0, blocked: 0 };
-      ms.count++;
-      if (isBlock) ms.blocked++;
+      ms.count += w;
+      if (isBlock) ms.blocked += w;
       matchMap.set(mk, ms);
     }
-    if (isReal(e.httpMethod)) bump(methods, e.httpMethod.toUpperCase(), isBlock);
-    const minute = Math.floor(e.timestamp / 60_000);
-    perMinute.set(minute, (perMinute.get(minute) ?? 0) + 1);
+    if (isReal(e.httpMethod)) bump(methods, e.httpMethod.toUpperCase(), isBlock, w);
+    if (e.timestamp !== null) {
+      const minute = Math.floor(e.timestamp / 60_000);
+      perMinute.set(minute, (perMinute.get(minute) ?? 0) + w);
+    }
 
-    if (e.isStatic) { staticOmitted++; continue; }
-    if (e.patterns.length > 0) patternHits++;
+    // Sem coluna de URI não há rotas nem padrões a avaliar.
+    if (!available.uri) continue;
+    if (e.isStatic) { staticOmitted += w; continue; }
+    if (e.patterns.length > 0) patternHits += w;
     for (const f of e.findings) {
       const st = catStats.get(f.category) ?? { count: 0, indicators: new Set<string>() };
       st.indicators.add(f.indicator);
       catStats.set(f.category, st);
     }
-    for (const c of e.patterns) catStats.get(c)!.count++;
+    for (const c of e.patterns) catStats.get(c)!.count += w;
     const key = e.uri || '(sem URI)';
     const r = routes.get(key) ?? { uri: key, hits: 0, blocked: 0, severity: 'normal' as Route['severity'], categories: [], indicators: [], args: [] };
-    r.hits++;
-    if (isBlock) r.blocked++;
+    r.hits += w;
+    if (isBlock) r.blocked += w;
     for (const c of e.patterns) if (!r.categories.includes(c)) r.categories.push(c);
     for (const f of e.findings) if (!r.indicators.includes(f.indicator)) r.indicators.push(f.indicator);
     if (isReal(e.args) && r.args.length < 5 && !r.args.includes(e.args)) r.args.push(e.args);
@@ -219,10 +233,9 @@ export function buildDossier(events: readonly WafEvent[]): Dossier {
     routes.set(key, r);
   }
 
-  const total = events.length;
   const blockRate = total ? (block / total) * 100 : 0;
   const spanMin = minTs !== null && maxTs !== null ? Math.max((maxTs - minTs) / 60_000, 1) : 1;
-  const avgPerMin = total / spanMin;
+  const avgPerMin = available.timestamp ? total / spanMin : 0;
   const peakPerMin = Math.max(0, ...perMinute.values());
 
   const categories: CategoryStat[] = CATEGORY_ORDER
@@ -234,7 +247,7 @@ export function buildDossier(events: readonly WafEvent[]): Dossier {
 
   const distinctRoutes = allRoutes.size;
   const dispersion = total ? (distinctRoutes / total) * 100 : 0;
-  const highDispersion = total > DISPERSION_MIN_EVENTS && dispersion > DISPERSION_HIGH_PCT;
+  const highDispersion = available.uri && total > DISPERSION_MIN_EVENTS && dispersion > DISPERSION_HIGH_PCT;
   const distinctUas = uas.size;
   const allUaMissing = total > 0 && uaAbsent === total;
 
@@ -258,9 +271,10 @@ export function buildDossier(events: readonly WafEvent[]): Dossier {
   if (scanners.size > 0) facts.push({ level: 'amber', text: `User-Agent de ferramenta/CLI: ${list(scanners)}` });
   if (allUaMissing) facts.push({ level: 'neutral', text: 'User-Agent não informado nos dados' });
   else if (uaAbsent > 0) facts.push({ level: 'amber', text: `User-Agent ausente (${formatNumber(uaAbsent)} evento(s))` });
-  if (peakPerMin >= PEAK_TAG_MIN) facts.push({ level: 'neutral', text: `Pico de ${formatNumber(peakPerMin)} req/min` });
+  if (available.timestamp && peakPerMin >= PEAK_TAG_MIN) facts.push({ level: 'neutral', text: `Pico de ${formatNumber(peakPerMin)} req/min` });
 
   return {
+    available,
     targetIp,
     distinctIps: ranked.length,
     total, allow, block, count, other, blockRate, minTs, maxTs,
@@ -273,28 +287,34 @@ export function buildDossier(events: readonly WafEvent[]): Dossier {
     matches: [...matchMap.values()].sort((a, b) => b.count - a.count || a.data.localeCompare(b.data)).slice(0, MATCH_SAMPLES),
     routes: [...routes.values()].sort((a, b) => b.hits - a.hits || a.uri.localeCompare(b.uri)),
     patternHits, staticOmitted,
-    timeline: buildTimeline(events, minTs, maxTs),
+    timeline: available.timestamp ? buildTimeline(events, minTs, maxTs) : buildTimeline([], null, null),
   };
 }
 
 /** Parágrafo técnico para colar em ticket. */
 export function buildTicketText(d: Dossier, tz: TimeZoneMode): string {
-  if (d.total === 0 || d.minTs === null || d.maxTs === null) return 'Sem eventos para resumir.';
+  if (d.total === 0) return 'Sem eventos para resumir.';
+  const a = d.available;
   const country = d.countries.length ? ` (${d.countries.join(', ')})` : '';
-  const who = d.distinctIps > 1
-    ? `Os eventos do log (${formatNumber(d.distinctIps)} IPs distintos; mais frequente: ${d.targetIp}${country})`
+  const who = !a.ip || d.targetIp === null
+    ? `Os eventos do log${a.ip && d.distinctIps > 1 ? ` (${formatNumber(d.distinctIps)} IPs distintos)` : ''}`
     : `O IP ${d.targetIp}${country}`;
   const fmt = (n: number): string => n.toLocaleString('pt-BR', { maximumFractionDigits: 1 });
   const parts: string[] = [];
-  parts.push(
-    `${who} realizou ${formatNumber(d.total)} requisição(ões) ao WAF entre ${formatDate(d.minTs, tz)} e ${formatDate(d.maxTs, tz)} (${tzLabel(tz)}, janela de ${formatDuration(d.maxTs - d.minTs)}), com média de ${fmt(d.avgPerMin)} req/min e pico de ${formatNumber(d.peakPerMin)} req/min.`,
-  );
-  parts.push(
-    `Foram ${formatNumber(d.block)} bloqueada(s) (${formatPercent(d.blockRate)}), ${formatNumber(d.allow)} permitida(s) e ${formatNumber(d.count)} contada(s)${d.other ? `, além de ${formatNumber(d.other)} com outras ações` : ''}.`,
-  );
-  parts.push(
-    `Acessou ${formatNumber(d.distinctRoutes)} rota(s) distinta(s) (${formatPercent(d.dispersion)} das requisições${d.highDispersion ? ', alta dispersão, compatível com enumeração' : ''}).`,
-  );
+  const window = a.timestamp && d.minTs !== null && d.maxTs !== null
+    ? ` entre ${formatDate(d.minTs, tz)} e ${formatDate(d.maxTs, tz)} (${tzLabel(tz)}, janela de ${formatDuration(d.maxTs - d.minTs)}), com média de ${fmt(d.avgPerMin)} req/min e pico de ${formatNumber(d.peakPerMin)} req/min`
+    : '';
+  parts.push(`${who} realizou ${formatNumber(d.total)} requisição(ões) ao WAF${window}.`);
+  if (a.action) {
+    parts.push(
+      `Foram ${formatNumber(d.block)} bloqueada(s) (${formatPercent(d.blockRate)}), ${formatNumber(d.allow)} permitida(s) e ${formatNumber(d.count)} contada(s)${d.other ? `, além de ${formatNumber(d.other)} com outras ações` : ''}.`,
+    );
+  }
+  if (a.uri) {
+    parts.push(
+      `Acessou ${formatNumber(d.distinctRoutes)} rota(s) distinta(s) (${formatPercent(d.dispersion)} das requisições${d.highDispersion ? ', alta dispersão, compatível com enumeração' : ''}).`,
+    );
+  }
   const uas = d.userAgents.slice(0, 3).map((u) => `"${u.value}"`).join('; ');
   if (uas) parts.push(`User-Agent(s): ${uas}.`);
   const rules = d.topRules.slice(0, 5).map((r) => `${r.value} (${formatNumber(r.count)}${r.blocked ? `, ${formatNumber(r.blocked)} bloq.` : ''})`).join(', ');

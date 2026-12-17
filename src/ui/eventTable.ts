@@ -40,13 +40,19 @@ export function mountEventTable(root: HTMLElement, store: Store): void {
 
   const sortBtn = h('button', { type: 'button', class: 'th-btn' });
   const th = (label: string): HTMLElement => h('th', { scope: 'col' }, label);
-  const argsTh = th('Args');
-  let showArgs = true;
+  // Colunas sem nenhum valor nos dados ficam ocultas (cabeçalho e células).
+  type Col = 'time' | 'action' | 'status' | 'count' | 'rule' | 'country' | 'method' | 'uri' | 'args' | 'ua';
+  const vis: Record<Col, boolean> = {
+    time: true, action: true, status: false, count: false, rule: true, country: true, method: true, uri: true, args: true, ua: true,
+  };
+  const timeTh = h('th', { scope: 'col' }, sortBtn);
+  const ths: Record<Col, HTMLElement> = {
+    time: timeTh, action: th('Ação'), status: th('Status'), count: th('Qtd'), rule: th('Regra'), country: th('País'),
+    method: th('Método'), uri: th('URI'), args: th('Args'), ua: th('User-Agent'),
+  };
+  const COLS: Col[] = ['time', 'action', 'status', 'count', 'rule', 'country', 'method', 'uri', 'args', 'ua'];
   const table = h('table', { class: 'events' },
-    h('thead', null, h('tr', null,
-      h('th', { scope: 'col' }, sortBtn),
-      th('Ação'), th('Regra'), th('País'), th('Método'), th('URI'), argsTh, th('User-Agent'),
-    )),
+    h('thead', null, h('tr', null, ...COLS.map((c) => ths[c]))),
     tbody,
   );
 
@@ -107,16 +113,18 @@ export function mountEventTable(root: HTMLElement, store: Store): void {
       class: `row ${open ? 'open' : ''} ${e.severity === 'critical' ? 'recon crit' : e.patterns.length ? 'recon' : ''}`.replace(/\s+/g, ' ').trim(), tabindex: '0', role: 'button',
       'aria-expanded': String(open), 'aria-label': `Evento ${e.action} em ${e.uri}. Expandir JSON bruto`,
     },
-      cell(formatDate(e.timestamp, store.getState().tz), 'mono nowrap'),
-      h('td', null, h('span', { class: `badge act-${/^[A-Z]+$/.test(e.action) ? e.action.toLowerCase() : 'other'}` }, h('i', { class: 'pill-dot' }), e.action)),
-      ruleCell(e),
-      cell(e.country, 'mono'),
-      isCorsPreflight(e.httpMethod)
+      vis.time && cell(e.timestamp === null ? (e.timeText ?? '') : formatDate(e.timestamp, store.getState().tz), 'mono nowrap'),
+      vis.action && h('td', null, h('span', { class: `badge act-${/^[A-Z]+$/.test(e.action) ? e.action.toLowerCase() : 'other'}` }, h('i', { class: 'pill-dot' }), e.action)),
+      vis.status && cell(e.status ?? '', 'mono'),
+      vis.count && cell(formatNumber(e.weight), 'mono nowrap'),
+      vis.rule && ruleCell(e),
+      vis.country && cell(e.country, 'mono'),
+      vis.method && (isCorsPreflight(e.httpMethod)
         ? h('td', { class: 'mono' }, e.httpMethod, ' ', h('span', { class: 'tag info-tag', title: 'Requisição OPTIONS: verificação prévia de CORS feita pelo navegador. Não é método incomum.' }, 'CORS Preflight'))
-        : cell(e.httpMethod, 'mono'),
-      uriCell(e),
-      showArgs && cell(e.args, 'mono args-col'),
-      cell(e.userAgent, 'trunc ua-col', true),
+        : cell(e.httpMethod, 'mono')),
+      vis.uri && uriCell(e),
+      vis.args && cell(e.args, 'mono args-col'),
+      vis.ua && cell(e.userAgent, 'trunc ua-col', true),
     );
     tr.addEventListener('click', () => toggle(e.id));
     tr.addEventListener('keydown', (ev) => {
@@ -128,7 +136,7 @@ export function mountEventTable(root: HTMLElement, store: Store): void {
     const out = [tr];
     if (open) {
       out.push(h('tr', { class: 'detail' },
-        h('td', { colspan: String(showArgs ? 8 : 7) }, h('pre', null, JSON.stringify(e.raw, null, 2)))));
+        h('td', { colspan: String(COLS.filter((c) => vis[c]).length) }, h('pre', null, JSON.stringify(e.raw, null, 2)))));
     }
     return out;
   };
@@ -137,7 +145,7 @@ export function mountEventTable(root: HTMLElement, store: Store): void {
   const sorted = (src: WafEvent[], dir: string): WafEvent[] => {
     if (sortedFor && sortedFor.src === src && sortedFor.dir === dir) return sortedFor.out;
     const mul = dir === 'desc' ? -1 : 1;
-    const out = [...src].sort((a, b) => (a.timestamp - b.timestamp || a.id - b.id) * mul);
+    const out = [...src].sort((a, b) => ((a.timestamp ?? 0) - (b.timestamp ?? 0) || a.id - b.id) * mul);
     sortedFor = { src, dir, out };
     return out;
   };
@@ -159,9 +167,19 @@ export function mountEventTable(root: HTMLElement, store: Store): void {
 
     if (!staticFor || staticFor.src !== s.events) {
       staticFor = { src: s.events, n: s.events.filter((e) => isStaticAsset(e.uri)).length };
-      showArgs = s.events.some((e) => e.args !== '' && e.args !== 'N/A');
+      const has = (pick: (e: WafEvent) => string): boolean => s.events.some((e) => pick(e) !== '' && pick(e) !== 'N/A');
+      vis.time = s.present.timestamp || s.events.some((e) => e.timeText !== undefined);
+      vis.action = s.present.action;
+      vis.status = s.present.status;
+      vis.count = s.present.count;
+      vis.rule = has((e) => e.ruleLabel);
+      vis.country = has((e) => e.country);
+      vis.method = s.present.method;
+      vis.uri = s.present.uri;
+      vis.args = has((e) => e.args);
+      vis.ua = has((e) => e.userAgent);
+      for (const c of COLS) ths[c].hidden = !vis[c];
     }
-    argsTh.hidden = !showArgs;
     hideInput.checked = s.filters.hideStatic;
     suspInput.checked = s.filters.onlySuspicious;
     staticInfo.textContent = `${formatNumber(staticFor.n)} asset(s) estático(s) no log`;

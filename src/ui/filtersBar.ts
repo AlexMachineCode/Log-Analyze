@@ -23,17 +23,23 @@ export function mountFiltersBar(root: HTMLElement, store: Store): void {
 
   const field = (label: string, id: string, el: HTMLElement): HTMLElement =>
     h('div', { class: 'field' }, h('label', { for: id }, label), el);
+  const fromField = h('div', { class: 'field' }, fromLabel, from);
+  const toField = h('div', { class: 'field' }, toLabel, to);
+  const actionField = field('Ação', 'f-action', action);
+  const methodField = field('Método HTTP', 'f-method', method);
+  const serviceField = field('Serviço (prefixo da URI)', 'f-service', service);
+  const categoryField = field('Categoria de padrão', 'f-category', category);
 
   const form = h('section', { class: 'panel filters', 'aria-label': 'Filtros' },
     field('Busca (URI, args, IP, User-Agent; no resumo: IP/país)', 'f-query', query),
-    field('Ação', 'f-action', action),
+    actionField,
     field('Regra (terminatingRuleId > sub-regra)', 'f-rule', rule),
-    field('Método HTTP', 'f-method', method),
-    field('Serviço (prefixo da URI)', 'f-service', service),
-    field('Categoria de padrão', 'f-category', category),
+    methodField,
+    serviceField,
+    categoryField,
     field('País', 'f-country', country),
-    h('div', { class: 'field' }, fromLabel, from),
-    h('div', { class: 'field' }, toLabel, to),
+    fromField,
+    toField,
     h('div', { class: 'field field-btn' }, clear),
     chips,
     error,
@@ -89,6 +95,12 @@ export function mountFiltersBar(root: HTMLElement, store: Store): void {
   const renderChips = (): void => {
     const f = store.getState().filters;
     chips.replaceChildren();
+    const ip = store.getState().selectedIp;
+    if (ip !== null) {
+      const b = h('button', { type: 'button', class: 'chip chip-info chip-btn', title: 'Voltar para todos os IPs' }, `IP: ${ip}  ✕`);
+      b.addEventListener('click', () => store.setState({ selectedIp: null, page: 0 }));
+      chips.append(b);
+    }
     for (const [label, value, key] of [['Rota', f.uri, 'uri']] as const) {
       if (!value) continue;
       const b = h('button', { type: 'button', class: 'chip chip-info chip-btn', title: `Remover filtro ${label}` }, `${label}: ${value}  ✕`);
@@ -140,6 +152,13 @@ export function mountFiltersBar(root: HTMLElement, store: Store): void {
     }
     fromLabel.textContent = `De (${tzLabel(s.tz)})`;
     toLabel.textContent = `Até (${tzLabel(s.tz)})`;
+    // Colunas ausentes no CSV: esconde só os filtros que não teriam dados.
+    const evMode = !summaryMode;
+    actionField.hidden = evMode && !s.present.action;
+    methodField.hidden = evMode && !s.present.method;
+    serviceField.hidden = categoryField.hidden = evMode && !s.present.uri;
+    fromField.hidden = toField.hidden = evMode && !s.present.timestamp;
+    query.placeholder = evMode ? [s.present.ip && 'IP', s.present.uri && 'URI', 'User-Agent'].filter(Boolean).join(', ') : 'IP ou país';
     const disabled = !s.analyzed || (s.events.length === 0 && s.summaries.length === 0);
     for (const el of [query, action, rule, country, method, service, category, from, to, clear]) el.disabled = disabled;
     if (summaryMode) for (const el of [action, method, service, category, from, to]) el.disabled = true;

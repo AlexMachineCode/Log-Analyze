@@ -9,9 +9,40 @@ export interface Finding {
   indicator: string;
 }
 
+/** Campos que o parser sabe extrair de uma coluna do CSV/TSV. */
+export type ColumnField =
+  | 'timestamp' | 'action' | 'ip' | 'country' | 'method' | 'uri' | 'args' | 'rule' | 'userAgent'
+  | 'subRule' | 'matchLocation' | 'matchedData' | 'status' | 'count';
+
+/** Quais colunas existem de fato nos dados carregados. A UI e os cálculos se adaptam a isto. */
+export interface ColumnPresence {
+  ip: boolean;
+  timestamp: boolean;
+  uri: boolean;
+  action: boolean;
+  status: boolean;
+  method: boolean;
+  count: boolean;
+}
+
+/** Mapeamento manual: nome normalizado da coluna -> campo (null = ignorar). */
+export type ColumnOverrides = Record<string, ColumnField | null>;
+
+export interface ColumnInfo {
+  columns: Array<{ name: string; key: string; field: ColumnField | null }>;
+}
+
 export interface WafEvent {
   id: number;
-  timestamp: number;
+  /** null quando o CSV não tem coluna de data/hora. */
+  timestamp: number | null;
+  /** Texto original de data_hora quando veio truncado (ex.: `16:58.0`) e não virou timestamp. */
+  timeText?: string;
+  /** Peso da linha: valor da coluna de contagem, ou 1 em log cru. */
+  weight: number;
+  /** Código HTTP, quando existe coluna de status. */
+  status: string | null;
+  /** 'N/A' quando não há coluna action nem status. */
   action: WafAction;
   terminatingRuleId: string;
   /** Sub-regra do grupo gerenciado (ex.: SQLi_QUERYARGUMENTS). Vazio se não informada. */
@@ -74,6 +105,9 @@ export interface ParseResult {
   summaries: IpSummary[];
   warnings: ParseWarning[];
   totalLines: number;
+  present: ColumnPresence;
+  /** Cabeçalho tabular detectado (base do mapeamento manual). null em JSON e em resumo por IP. */
+  columns: ColumnInfo | null;
 }
 
 export interface Filters {

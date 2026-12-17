@@ -8,6 +8,8 @@ import { assessRisk, buildReferral } from '../risk.ts';
 import type { Dossier, Route, Timeline } from '../dossier.ts';
 import type { RankItem, WafEvent } from '../types.ts';
 import type { DossierAction, Store } from '../store.ts';
+import { buildIpPanel } from './ipList.ts';
+import type { IpSort } from './ipList.ts';
 
 const W = 1000, H = 270, ML = 46, MR = 10, MT = 34, MB = 30;
 const MAX_BAR = 28;
@@ -53,6 +55,7 @@ export function mountDossier(root: HTMLElement, store: Store): void {
   let routeView: 'all' | 'patterns' = 'all';
   let granularity: number | null = null;
   let referralOpen = false;
+  let ipSort: IpSort = 'risk';
   let tlCache: { events: unknown; size: number; value: Timeline } | null = null;
 
   const gotoEvents = (patch: Partial<ReturnType<Store['getState']>['filters']>): void => {
@@ -65,10 +68,11 @@ export function mountDossier(root: HTMLElement, store: Store): void {
   let viewCache: { source: WafEvent[]; action: DossierAction; events: WafEvent[]; dossier: Dossier } | null = null;
   const view = (): { events: WafEvent[]; dossier: Dossier } => {
     const st = store.getState();
-    if (st.dossierAction === 'ALL') return { events: st.events, dossier: store.dossier() };
-    if (!viewCache || viewCache.source !== st.events || viewCache.action !== st.dossierAction) {
-      const events = st.events.filter((e) => e.action === st.dossierAction);
-      viewCache = { source: st.events, action: st.dossierAction, events, dossier: buildDossier(events) };
+    const scoped = store.scopedEvents();
+    if (st.dossierAction === 'ALL') return { events: scoped, dossier: store.dossier() };
+    if (!viewCache || viewCache.source !== scoped || viewCache.action !== st.dossierAction) {
+      const events = scoped.filter((e) => e.action === st.dossierAction);
+      viewCache = { source: scoped, action: st.dossierAction, events, dossier: buildDossier(events, st.present) };
     }
     return { events: viewCache.events, dossier: viewCache.dossier };
   };
@@ -95,6 +99,7 @@ export function mountDossier(root: HTMLElement, store: Store): void {
         d.other > 0 && ` · outras ${formatNumber(d.other)}`),
     );
 
+    const av = d.available;
     const uas = d.userAgents.length
       ? h('div', { class: 'ua-list' },
           ...d.userAgents.slice(0, 3).map((u) => h('span', { class: 'ua', title: `${u.value} (${formatNumber(u.count)})` }, u.value)),
@@ -105,23 +110,24 @@ export function mountDossier(root: HTMLElement, store: Store): void {
       h('div', { class: 'target-head' },
         h('span', { class: 'sec-icon accent' }, icon('target', 18)),
         h('div', { class: 'target-id' },
-          h('span', { class: 'eyebrow' }, 'IP Investigado'),
-          h('strong', { class: 'target-ip mono' }, d.targetIp)),
+          h('span', { class: 'eyebrow' }, d.targetIp ? 'IP Investigado' : 'Visão geral'),
+          h('strong', { class: 'target-ip mono' },
+            d.targetIp ?? (av.ip && d.distinctIps > 1 ? `Todos os IPs (${formatNumber(d.distinctIps)})` : 'Métricas gerais do CSV'))),
         d.countries.length > 0 && h('span', { class: 'country-badge mono' }, d.countries.join(' · ')),
       ),
-      d.distinctIps > 1 && h('p', { class: 'hint' }, `O log contém ${formatNumber(d.distinctIps)} IPs. O IP acima é o mais frequente e os indicadores consideram todos os eventos.`),
+      d.targetIp === null && av.ip && d.distinctIps > 1 && h('p', { class: 'hint' }, 'Visão agregada: os indicadores consideram os eventos de todos os IPs listados acima.'),
       h('div', { class: 'facts' },
-        fact('Total de eventos', formatNumber(d.total)),
-        fact('ALLOW vs BLOCK', ratio),
-        fact('Rotas distintas', `${formatNumber(d.distinctRoutes)} (${formatPercent(d.dispersion)}${d.highDispersion ? ' • alta dispersão' : ''})`,
+        fact(av.count ? 'Total de requisições' : 'Total de eventos', formatNumber(d.total)),
+        av.action && fact('ALLOW vs BLOCK', ratio),
+        av.uri && fact('Rotas distintas', `${formatNumber(d.distinctRoutes)} (${formatPercent(d.dispersion)}${d.highDispersion ? ' • alta dispersão' : ''})`,
           'URIs únicas ÷ total de eventos. Acima de 60% em amostras com mais de 15 eventos indica alta dispersão'),
-        fact('Pico máximo', `${formatNumber(d.peakPerMin)} req/min`, 'Maior número de eventos em um minuto'),
-        fact('Média', `${d.avgPerMin.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} req/min`, 'Total de eventos ÷ minutos da janela (mínimo de 1 min)'),
-        h('div', { class: 'fact fact-wide' },
+        av.timestamp && fact('Pico máximo', `${formatNumber(d.peakPerMin)} req/min`, 'Maior número de eventos em um minuto'),
+        av.timestamp && fact('Média', `${d.avgPerMin.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} req/min`, 'Total de eventos ÷ minutos da janela (mínimo de 1 min)'),
+        av.timestamp && h('div', { class: 'fact fact-wide' },
           h('span', { class: 'fact-label' }, `Janela temporal (${tzLabel(tz)})`),
           h('div', { class: 'fact-value' }, d.minTs !== null && d.maxTs !== null
             ? h('span', { class: 'mono window-text' }, formatWindow(d.minTs, d.maxTs, tz)) : '—')),
-        fact('User-Agent(s)', uas),
+        d.userAgents.length > 0 && fact('User-Agent(s)', uas),
       ),
       h('div', { class: 'chips', 'aria-label': 'Fatos observados' },
         ...d.facts.map((f) => {
@@ -151,7 +157,8 @@ export function mountDossier(root: HTMLElement, store: Store): void {
     return `M${x} ${bottom}V${top + r}Q${x} ${top} ${x + r} ${top}H${x + w - r}Q${x + w} ${top} ${x + w} ${top + r}V${bottom}Z`;
   };
 
-  const timeline = (d: Dossier, events: WafEvent[], tz: ReturnType<Store['getState']>['tz']): HTMLElement => {
+  const timeline = (d: Dossier, events: WafEvent[], tz: ReturnType<Store['getState']>['tz']): HTMLElement | false => {
+    if (!d.available.timestamp) return false;
     const t = currentTimeline(d, events);
     const span = (d.maxTs ?? 0) - (d.minTs ?? 0);
 
@@ -383,6 +390,19 @@ export function mountDossier(root: HTMLElement, store: Store): void {
     return b;
   };
 
+  /** Aviso discreto sobre colunas ausentes e o que deixou de ser exibido. */
+  const missingNote = (d: Dossier): HTMLElement | false => {
+    const a = d.available;
+    const notes: string[] = [];
+    if (!a.timestamp) notes.push('sem data/hora: gráfico de picos por horário oculto');
+    if (!a.uri) notes.push('sem URI: ranking de rotas e regras de padrão desativados');
+    if (!a.action) notes.push('sem action nem status: métrica e filtro de Block/Allow ocultos');
+    if (!a.ip) notes.push('sem IP: visão por IP oculta');
+    const list = notes.filter(Boolean);
+    if (!list.length) return false;
+    return h('p', { class: 'hint missing-note' }, `Colunas ausentes no CSV (${list.join('; ')}).`);
+  };
+
   /* ---------- Filtro rápido por ação ---------- */
   const actionBar = (d: Dossier, current: DossierAction): HTMLElement => {
     const opt = (id: DossierAction, label: string, n: number): HTMLButtonElement => {
@@ -460,16 +480,17 @@ export function mountDossier(root: HTMLElement, store: Store): void {
   let last: unknown[] = [];
   const render = (force = false): void => {
     const st = store.getState();
-    const key = [st.events, st.tz, st.analyzed, st.summaries, st.dossierAction];
+    const key = [st.events, st.tz, st.analyzed, st.summaries, st.dossierAction, st.selectedIp];
     if (!force && key.every((v, i) => v === last[i])) return;
     last = key;
     box.hidden = !st.analyzed || store.isSummaryMode() || st.events.length === 0;
     if (box.hidden) return;
     const d = store.dossier();
     const v = view();
-    replaceChildren(box, actionBar(d, st.dossierAction), banner(d, st.tz), diagnosis(d, st.tz),
+    const ipPanel = buildIpPanel(store, ipSort, (m) => { ipSort = m; render(true); });
+    replaceChildren(box, ipPanel, d.available.action && actionBar(d, st.dossierAction), missingNote(d), banner(d, st.tz), diagnosis(d, st.tz),
       timeline(v.dossier, v.events, st.tz),
-      h('div', { class: 'bento' }, rulesAndMethods(v.dossier), endpoints(v.dossier)), ticket(d, st.tz));
+      h('div', { class: 'bento' }, rulesAndMethods(v.dossier), d.available.uri && endpoints(v.dossier)), ticket(d, st.tz));
   };
   store.subscribe(() => render());
   render();

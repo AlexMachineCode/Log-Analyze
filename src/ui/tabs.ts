@@ -57,7 +57,7 @@ export function mountTabs(
         b.tabIndex = s.tab === id ? 0 : -1;
         b.classList.toggle('active', s.tab === id);
       }
-      counter.textContent = `${formatNumber(store.filtered().length)} de ${formatNumber(s.events.length)} eventos na tabela`;
+      counter.textContent = `${formatNumber(store.filtered().length)} de ${formatNumber(store.scopedEvents().length)} eventos na tabela`;
     } else {
       // Sem abas: o painel de métricas sempre aparece. A tabela de eventos/resumo aparece só com dados.
       panels.dossier.hidden = false;
